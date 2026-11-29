@@ -95,7 +95,7 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 		MaxMessageData: 4096,
 		MaxCursors:   1100,
 		BatchTimeout: 2 * time.Millisecond,
-		SendInterval: 12 * time.Millisecond,
+		SendInterval: 30 * time.Millisecond,
 		SendWindow:   3,
 		StreamResyncAfter: 2 * time.Second,
 
@@ -500,6 +500,7 @@ type cupsWS struct {
 	recvSince map[string]time.Time
 
 	sendQueue chan []byte
+	rateLimitedUntil atomic.Int64
 
 	pull atomic.Pointer[func(max int) [][]byte]
 	wake chan struct{}
@@ -851,10 +852,8 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		if !w.connected.Load() {
 			continue
 		}
-		if d := w.config.SendInterval - time.Since(w.lastSend); d > 0 {
-			if !sleepCtx(w.ctx, d) {
-				return
-			}
+		if err := w.pace(); err != nil {
+			return
 		}
 		buf = buf[:0]
 		if next != nil && add(next) {
@@ -920,6 +919,15 @@ func dialLane(dial func(ctx context.Context, network, addr string) (net.Conn, er
 const lanePollIdle = 50 * time.Millisecond
 
 func (w *cupsWS) pace() error {
+	if until := w.rateLimitedUntil.Load(); until > 0 {
+		now := time.Now().UnixNano()
+		if until > now {
+			d := time.Duration(until - now)
+			if !sleepCtx(w.ctx, d) {
+				return errStopped
+			}
+		}
+	}
 	if w.config.SendInterval <= 0 {
 		return nil
 	}
@@ -1087,6 +1095,11 @@ func (w *cupsWS) handleReply(raw []byte) {
 		}
 	}
 	if e, ok := obj["error"]; ok {
+		if errMap, ok := e.(map[string]interface{}); ok {
+			if code, _ := errMap["code"].(float64); int(code) == 429 {
+				w.rateLimitedUntil.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+			}
+		}
 		if n := w.stats.rpcErrors.Add(1); n == 1 || n%100 == 0 {
 			utils.Debugf("[CUPS] room %s turned down a message (%d so far): %v", shortRoom(w.roomUUID), n, e)
 		}

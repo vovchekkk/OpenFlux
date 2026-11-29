@@ -10,16 +10,16 @@ const stripePieceBytes = 8192/4 - 2 - 10
 
 var stripeOptions = transport.StripeOptions{
 	PieceBytes:    stripePieceBytes,
-	DeadAfter:     3 * time.Second,
+	DeadAfter:     15 * time.Second,
 	NoDups:        true,
 	InitRTO:       2 * time.Second,
-	MinRTO:        1500 * time.Millisecond,
-	MaxRTO:        8 * time.Second,
+	MinRTO:        1 * time.Second,
+	MaxRTO:        10 * time.Second,
 	NoPacing:      true,
 	CodelTarget:   1500 * time.Millisecond,
 	CodelInterval: 6 * time.Second,
 	AckInterval:   100 * time.Millisecond,
-	HoleDeadline:  10 * time.Second,
+	HoleDeadline:  15 * time.Second,
 	LaneWindow:    true,
 }
 

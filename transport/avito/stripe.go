@@ -20,24 +20,16 @@ import (
 // big one keeps the stripe's per-piece bookkeeping small.
 const stripePieceBytes = 32 << 10
 
-// stripeOptions: a room loses nothing while its socket is up, so no
-// spare-room copies; an op and the ack that comes back on the other room
-// take a second or so when the rooms are busy, so a lane counts as dead only
-// after seconds of silence.
 var stripeOptions = transport.StripeOptions{
-	PieceBytes: stripePieceBytes,
-	DeadAfter:  5 * time.Second,
-	NoDups:     true,
-	// An op takes ~0.4-1.5 s to be acked and the ack of the stripe comes back
-	// on another room; with the default 500 ms to 2 s timeout nearly every
-	// piece was sent twice (16 pairs: 898 resends for 901 pieces).
-	InitRTO: 3 * time.Second,
-	MinRTO:  2 * time.Second,
-	MaxRTO:  10 * time.Second,
+	PieceBytes:   stripePieceBytes,
+	DeadAfter:    15 * time.Second,
+	NoDups:       true,
+	InitRTO:      3 * time.Second,
+	MinRTO:       2 * time.Second,
+	MaxRTO:       10 * time.Second,
+	HoleDeadline: 15 * time.Second,
 }
 
-// lanePollIdle is how long an idle lane sleeps before it asks the stripe
-// again without being woken.
 const lanePollIdle = 50 * time.Millisecond
 
 // startStripe pairs the rooms into lanes and starts the stripe. The rooms'

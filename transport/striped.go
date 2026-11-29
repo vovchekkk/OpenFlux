@@ -1542,6 +1542,7 @@ type reorderBuffer struct {
 	gen     uint64 // bumped by every new piece
 	ring    []reorderSlot
 	count   int
+	resyncCand uint32
 	hole    time.Duration // 0: holeDeadline
 	out     chan reorderOut
 	gapNext bool
@@ -1586,11 +1587,17 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.started = true
 		r.startAt(seq, low)
 	}
-	r.gen++ // even a duplicate or a late piece: the sender should hear we have it
+	r.gen++
 	if d := int32(seq - r.next); d >= 2*reorderWindow || d < -reorderWindow {
-		// Nowhere near the window: the sender restarted (each run starts at
-		// a random seq). Start over at its new position.
-		r.resyncLocked(seq, low)
+		if r.count == 0 || r.resyncCand == seq-1 || r.resyncCand == seq {
+			r.resyncLocked(seq, low)
+			r.resyncCand = 0
+		} else {
+			r.resyncCand = seq
+			return
+		}
+	} else {
+		r.resyncCand = 0
 	}
 	if seqBefore(seq, r.next) {
 		r.late++

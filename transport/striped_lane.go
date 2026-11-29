@@ -202,15 +202,12 @@ func (l *laneState) lostOne() {
 	l.wLost++
 }
 
-// dead: the lane keeps sending and nothing it sends arrives - the SFU is not
-// forwarding it (a subscription that never started or broke). Such a lane
-// only gets a probe now and then until something arrives again.
 func (l *laneState) dead(now time.Time) bool {
 	after := l.deadAfter
 	if after <= 0 {
 		after = deadAfterDefault
 	}
-	return l.started && l.unanswered >= 20 && now.Sub(l.deliveredAt) > after
+	return l.started && l.unanswered >= 100 && now.Sub(l.deliveredAt) > after
 }
 
 const deadAfterDefault = 600 * time.Millisecond
