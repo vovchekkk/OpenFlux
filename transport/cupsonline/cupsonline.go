@@ -1466,11 +1466,11 @@ func (t *CupsonlineTransport) Stop() error {
 }
 
 func (t *CupsonlineTransport) Send(data []byte) error {
-	if len(data) > t.config.MaxPayloadBytes {
-		return fmt.Errorf("cups: посылка %d байт больше предела %d", len(data), t.config.MaxPayloadBytes)
-	}
 	if st := t.stripe.Load(); st != nil {
 		return st.Send(data)
+	}
+	if len(data) > t.config.MaxPayloadBytes {
+		return fmt.Errorf("cups: посылка %d байт больше предела %d: %w", len(data), t.config.MaxPayloadBytes, transport.ErrRecordTooLarge)
 	}
 	ws := t.pickRoom()
 	if ws == nil {
