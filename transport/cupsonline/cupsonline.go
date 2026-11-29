@@ -92,7 +92,7 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 
 		BatchMaxPackets: 256,
 		BatchMaxBytes:   22000,
-		MaxMessageData: 12288,
+		MaxMessageData: 4096,
 		MaxCursors:   1100,
 		BatchTimeout: 2 * time.Millisecond,
 		SendInterval: 12 * time.Millisecond,
@@ -1274,7 +1274,7 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	if ms := envInt("CUPS_SEND_MS"); ms > 0 {
 		t.config.SendInterval = time.Duration(ms) * time.Millisecond
 	}
-	if n := envInt("CUPS_MSG_BYTES"); n >= 2048 && n <= 12288 {
+	if n := envInt("CUPS_MSG_BYTES"); n >= 1024 && n <= 6144 {
 		t.config.MaxMessageData = n
 	}
 	if s := os.Getenv("CUPS_WINDOW"); s != "" {
