@@ -39,9 +39,10 @@ type Session struct {
 	peerKeepalive     bool
 	noPong            bool
 
-	candidate     *candidatePeer
-	candidateLast time.Time
-	nudgeLast     time.Time // the last hello an exit sent to a peer that spoke out of turn
+	candidate      *candidatePeer
+	candidateLast  time.Time
+	nudgeLast      time.Time
+	lastHelloReply time.Time
 
 	links map[string]*transportLink
 	order []string
@@ -1413,8 +1414,11 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		s.ready = true
 	}
 	link.lastHeard = time.Now()
+	now := time.Now()
+	replyPending := !wasReady && !echo && zero && now.Sub(s.lastHelloReply) >= 500*time.Millisecond
 	var names []string
-	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) {
+	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) || replyPending {
+		s.lastHelloReply = now
 		names = append(names, s.order...)
 	}
 	peer := s.peer

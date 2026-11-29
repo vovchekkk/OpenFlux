@@ -88,12 +88,15 @@ func registerRoom(ctx context.Context, roomID string) error {
 	return nil
 }
 
-// isRoomNotFound reports whether a ShareDB error is Avito's "this room was never joined".
-func isRoomNotFound(errMsg interface{}) bool {
+func shareDBErrorCode(errMsg interface{}) string {
 	m, ok := errMsg.(map[string]interface{})
 	if !ok {
-		return false
+		return ""
 	}
 	code, _ := m["code"].(string)
-	return code == "ERR_ROOM_NOT_FOUND"
+	return code
+}
+
+func isRoomNotFound(errMsg interface{}) bool {
+	return shareDBErrorCode(errMsg) == "ERR_ROOM_NOT_FOUND"
 }

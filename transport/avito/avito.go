@@ -93,10 +93,11 @@ func DefaultAvitoConfig() AvitoConfig {
 }
 
 var (
-	errRoomGone = errors.New("комната не существует")
-	errRefused  = errors.New("refused")
-	errNoRoom   = errors.New("avito: нет подключённой комнаты")
-	errStopped  = errors.New("avito: транспорт остановлен")
+	errRoomGone      = errors.New("комната не существует")
+	errRefused       = errors.New("refused")
+	errNoRoom        = errors.New("avito: нет подключённой комнаты")
+	errStopped       = errors.New("avito: транспорт остановлен")
+	errRoomExhausted = errors.New("avito: лимит операций комнаты исчерпан")
 )
 
 func createRoom(ctx context.Context, cookies string) (string, error) {
@@ -339,6 +340,11 @@ func (w *avitoWS) run() {
 		}
 		utils.Debugf("[AVITO] ws error (%s): %v", w.roomID[:8], err)
 		w.stats.reconnects.Add(1)
+		if errors.Is(err, errRoomExhausted) {
+			utils.Infof("[AVITO] room %s exhausted (ERR_ROOM_OPERATION_LIMIT), retiring", w.roomID[:8])
+			<-w.ctx.Done()
+			return
+		}
 		if w.needJoin {
 			w.needJoin = false
 			if jerr := registerRoom(w.ctx, w.roomID); jerr != nil {
@@ -374,6 +380,10 @@ func (w *avitoWS) connectAndServe() error {
 	}()
 
 	conn.SetReadLimit(w.config.MaxMessageBytes)
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(w.config.WSReadTimeout))
+		return nil
+	})
 
 	if err := w.subscribe(); err != nil {
 		return err
@@ -381,10 +391,6 @@ func (w *avitoWS) connectAndServe() error {
 	w.connected.Store(true)
 	utils.Debugf("[AVITO] WS ready: %s ver=%d docLen=%d", w.roomID[:8], w.ver, w.docLen)
 
-	// Single reader dispatches acks to sendLoop and peer ops to onData. Both
-	// loops belong to this socket: done ends them with it, and the send loop
-	// is waited for, so a loop from a dead socket never takes the next one's
-	// acks or writes into it with a stale version.
 	c := &avitoConn{done: make(chan struct{}), ack: make(chan map[string]interface{}, 64)}
 	readDone := make(chan error, 1)
 	go func() {
@@ -396,12 +402,19 @@ func (w *avitoWS) connectAndServe() error {
 		sendDone <- w.sendLoop(c)
 	}()
 
-	readEnded, sendEnded := false, false
+	pingDone := make(chan error, 1)
+	go func() {
+		pingDone <- w.keepAliveLoop(conn, c)
+	}()
+
+	readEnded, sendEnded, pingEnded := false, false, false
 	select {
 	case err = <-readDone:
 		readEnded = true
 	case err = <-sendDone:
 		sendEnded = true
+	case err = <-pingDone:
+		pingEnded = true
 	case <-w.ctx.Done():
 		err = errStopped
 	}
@@ -411,13 +424,33 @@ func (w *avitoWS) connectAndServe() error {
 	if !sendEnded {
 		<-sendDone
 	}
-	// The reader too: the deferred w.conn = nil must not land under it, and
-	// it must never go on to read the next socket. conn.Close above makes
-	// its ReadMessage fail at once.
 	if !readEnded {
 		<-readDone
 	}
+	if !pingEnded {
+		<-pingDone
+	}
 	return err
+}
+
+func (w *avitoWS) keepAliveLoop(conn *websocket.Conn, c *avitoConn) error {
+	tick := time.NewTicker(25 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-w.ctx.Done():
+			return errStopped
+		case <-c.done:
+			return errStopped
+		case <-tick.C:
+			w.writeMu.Lock()
+			err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(w.config.WSWriteTimeout))
+			w.writeMu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // avitoConn is one socket's lifetime: done closes when it ends, ack carries
@@ -515,43 +548,65 @@ func (w *avitoWS) sendLoop(c *avitoConn) error {
 func (w *avitoWS) sendOp(c *avitoConn, data []byte) error {
 	encoded := base64.StdEncoding.EncodeToString(data)
 
-	var op []interface{}
-	if w.docLen > 0 {
-		op = []interface{}{map[string]int{"d": w.docLen}, encoded}
-	} else {
-		op = []interface{}{encoded}
-	}
-
-	if err := w.writeJSON(map[string]interface{}{
-		"a": "op", "c": "docs", "d": w.roomID,
-		"v": w.ver, "src": w.connID, "seq": w.seq, "op": op,
-	}); err != nil {
-		return err
-	}
-
-	// Wait for the ack from readLoop.
-	select {
-	case reply := <-c.ack:
-		if errMsg := reply["error"]; errMsg != nil {
-			w.stats.errors.Add(1)
-			return fmt.Errorf("op error: %v", errMsg)
-		}
-		if v, ok := reply["v"].(float64); ok {
-			w.ver = int(v) + 1
+	for attempt := 0; attempt < 6; attempt++ {
+		var op []interface{}
+		if w.docLen > 0 {
+			op = []interface{}{map[string]int{"d": w.docLen}, encoded}
 		} else {
-			w.ver++
+			op = []interface{}{encoded}
 		}
-	case <-c.done:
-		return errStopped
-	case <-w.ctx.Done():
-		return errStopped
-	}
 
-	w.seq++
-	w.docLen = len(encoded)
-	w.stats.opsSent.Add(1)
-	w.stats.bytesSent.Add(uint64(len(data)))
-	return nil
+		if err := w.writeJSON(map[string]interface{}{
+			"a": "op", "c": "docs", "d": w.roomID,
+			"v": w.ver, "src": w.connID, "seq": w.seq, "op": op,
+		}); err != nil {
+			return err
+		}
+
+		select {
+		case reply := <-c.ack:
+			if errMsg := reply["error"]; errMsg != nil {
+				w.stats.errors.Add(1)
+				code := shareDBErrorCode(errMsg)
+				if code == "ERR_ROOM_OPERATION_LIMIT" {
+					return fmt.Errorf("%w: %v", errRoomExhausted, errMsg)
+				}
+				if code == "ERR_ACTION_RATE_LIMITED" && attempt < 5 {
+					w.seq++
+					backoff := time.Duration(attempt+1) * 1500 * time.Millisecond
+					utils.Debugf("[AVITO] room %s action rate limited, backing off %v", w.roomID[:8], backoff)
+					t := time.NewTimer(backoff)
+					select {
+					case <-t.C:
+					case <-c.done:
+						t.Stop()
+						return errStopped
+					case <-w.ctx.Done():
+						t.Stop()
+						return errStopped
+					}
+					continue
+				}
+				return fmt.Errorf("op error: %v", errMsg)
+			}
+			if v, ok := reply["v"].(float64); ok {
+				w.ver = int(v) + 1
+			} else {
+				w.ver++
+			}
+		case <-c.done:
+			return errStopped
+		case <-w.ctx.Done():
+			return errStopped
+		}
+
+		w.seq++
+		w.docLen = len(encoded)
+		w.stats.opsSent.Add(1)
+		w.stats.bytesSent.Add(uint64(len(data)))
+		return nil
+	}
+	return fmt.Errorf("op rate limit retries exhausted")
 }
 
 func (w *avitoWS) Send(data []byte) error {

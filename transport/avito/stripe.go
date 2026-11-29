@@ -25,20 +25,26 @@ const stripePieceBytes = 32 << 10
 // take a second or so when the rooms are busy, so a lane counts as dead only
 // after seconds of silence.
 var stripeOptions = transport.StripeOptions{
-	PieceBytes: stripePieceBytes,
-	DeadAfter:  5 * time.Second,
-	NoDups:     true,
-	// An op takes ~0.4-1.5 s to be acked and the ack of the stripe comes back
-	// on another room; with the default 500 ms to 2 s timeout nearly every
-	// piece was sent twice (16 pairs: 898 resends for 901 pieces).
-	InitRTO: 3 * time.Second,
-	MinRTO:  2 * time.Second,
-	MaxRTO:  10 * time.Second,
+	PieceBytes:    stripePieceBytes,
+	DeadAfter:     5 * time.Second,
+	NoDups:        true,
+	InitRTO:       3 * time.Second,
+	MinRTO:        2 * time.Second,
+	MaxRTO:        10 * time.Second,
+	NoPacing:      true,
+	CodelTarget:   1500 * time.Millisecond,
+	CodelInterval: 6 * time.Second,
+	AckInterval:   150 * time.Millisecond,
+	HoleDeadline:  10 * time.Second,
+	LaneWindow:    true,
 }
 
-// lanePollIdle is how long an idle lane sleeps before it asks the stripe
-// again without being woken.
-const lanePollIdle = 50 * time.Millisecond
+const (
+	lanePollIdle    = 50 * time.Millisecond
+	pullCoalesce    = 25 * time.Millisecond
+	pullMinInterval = 220 * time.Millisecond
+	pullMaxCoalesce = 64 << 10
+)
 
 // startStripe pairs the rooms into lanes and starts the stripe. The rooms'
 // own goroutines are started by Start right after, already pulling.
@@ -60,16 +66,17 @@ func (t *AvitoTransport) startStripe() error {
 	return nil
 }
 
-// pullLoop is sendLoop for a lane's tx room: whenever the room is free (the
-// last op acked) it takes pieces from the stripe up to ChunkBytes and sends
-// them as one op. What the room cannot take yet waits in the stripe's queue.
 func (w *avitoWS) pullLoop(c *avitoConn, src func(max int) [][]byte) error {
 	var hdr [4]byte
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
+	linger := time.NewTimer(time.Hour)
+	defer linger.Stop()
+	paceTimer := time.NewTimer(time.Hour)
+	defer paceTimer.Stop()
+	var lastOp time.Time
 	var blob []byte
-	for {
-		blob = blob[:0]
+	drain := func() {
 		for len(blob) < w.config.ChunkBytes {
 			pieces := src(1)
 			if len(pieces) == 0 {
@@ -81,6 +88,10 @@ func (w *avitoWS) pullLoop(c *avitoConn, src func(max int) [][]byte) error {
 				blob = append(blob, p...)
 			}
 		}
+	}
+	for {
+		blob = blob[:0]
+		drain()
 		if len(blob) == 0 {
 			idle.Reset(lanePollIdle)
 			select {
@@ -94,6 +105,35 @@ func (w *avitoWS) pullLoop(c *avitoConn, src func(max int) [][]byte) error {
 			idle.Stop()
 			continue
 		}
+		if len(blob) < pullMaxCoalesce {
+			linger.Reset(pullCoalesce)
+			select {
+			case <-w.ctx.Done():
+				linger.Stop()
+				return errStopped
+			case <-c.done:
+				linger.Stop()
+				return errStopped
+			case <-linger.C:
+			}
+			drain()
+		}
+		if !lastOp.IsZero() {
+			if wait := pullMinInterval - time.Since(lastOp); wait > 0 {
+				paceTimer.Reset(wait)
+				select {
+				case <-w.ctx.Done():
+					paceTimer.Stop()
+					return errStopped
+				case <-c.done:
+					paceTimer.Stop()
+					return errStopped
+				case <-paceTimer.C:
+				}
+				drain()
+			}
+		}
+		lastOp = time.Now()
 		if err := w.sendOp(c, blob); err != nil {
 			return err
 		}

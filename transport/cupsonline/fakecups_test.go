@@ -726,6 +726,24 @@ func TestLargePacketsSplitAndReassemble(t *testing.T) {
 	})
 }
 
+func TestRangesPackingRoundTrips(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 5, 6, 7, 11, 12, 13, 23, 24, 25, 100, 4096} {
+		in := make([]byte, n)
+		for i := range in {
+			in[i] = byte(i*7 + 1)
+		}
+		rawRanges := rangesFromBytes(in)
+		rangesIface := make([]interface{}, len(rawRanges))
+		for i, r := range rawRanges {
+			rangesIface[i] = r
+		}
+		out := bytesFromRanges(rangesIface)
+		if len(out) < len(in) || !bytes.Equal(out[:len(in)], in) {
+			t.Fatalf("len %d did not round-trip via ranges", n)
+		}
+	}
+}
+
 func TestNumberPackingRoundTrips(t *testing.T) {
 	for _, n := range []int{0, 1, 2, 5, 6, 7, 11, 12, 13, 100, 4096} {
 		in := make([]byte, n)
